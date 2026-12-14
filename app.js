@@ -35,6 +35,7 @@ let accessToken = null;
 let refreshToken = null;
 let vehicleData = {};
 let refreshPromise = null;         // single-flight guard
+let sessionGeneration = 0;
 let vinCache = null;               // VIN doesn't change, fetch once
 let refs = {};                     // cached DOM lookups
 let fordRequestQueue = Promise.resolve();
@@ -423,9 +424,12 @@ function setupFordRateLimitSync() {
 }
 
 function enqueueFordRequest(request) {
+  const generation = sessionGeneration;
   const run = async () => {
     const waitTime = Math.max(0, readFordCooldown() - Date.now());
     if (waitTime > 0) await wait(waitTime);
+
+    if (generation !== sessionGeneration) throw new Error('Session ended');
 
     const response = await request();
     setFordCooldown(Date.now() + FORD_REQUEST_INTERVAL_MS);
@@ -442,13 +446,16 @@ async function fordFetch(url, options) {
 }
 
 async function apiCall(endpoint, options = {}) {
+  const generation = sessionGeneration;
   const { retriedAuth = false, retriedRateLimit = false } = options;
   const resp = await fordFetch(`${API_BASE}${endpoint}`, {
     headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' }
   });
+  if (generation !== sessionGeneration) throw new Error('Session ended');
 
   if (resp.status === 401 && refreshToken && !retriedAuth) {
     await refreshAccessToken();
+    if (generation !== sessionGeneration) throw new Error('Session ended');
     return apiCall(endpoint, { ...options, retriedAuth: true });
   }
 
@@ -457,17 +464,21 @@ async function apiCall(endpoint, options = {}) {
     setFordCooldown(Date.now() + retryAfterMs);
     if (!retriedRateLimit) {
       await wait(retryAfterMs);
+      if (generation !== sessionGeneration) throw new Error('Session ended');
       return apiCall(endpoint, { ...options, retriedRateLimit: true });
     }
     throw new FordRateLimitError(retryAfterMs);
   }
 
   if (!resp.ok) throw new Error(`API error: ${resp.status}`);
-  return resp.json();
+  const data = await resp.json();
+  if (generation !== sessionGeneration) throw new Error('Session ended');
+  return data;
 }
 
 async function refreshAccessToken() {
   if (refreshPromise) return refreshPromise;
+  const generation = sessionGeneration;
 
   refreshPromise = (async () => {
     try {
@@ -486,10 +497,12 @@ async function refreshAccessToken() {
       if (!resp.ok) throw new Error(`Refresh failed: ${resp.status}`);
 
       const data = await resp.json();
+      if (generation !== sessionGeneration) throw new Error('Session ended');
       accessToken = data.access_token;
       refreshToken = data.refresh_token;
       saveRefreshToken(refreshToken, data.refresh_token_expires_in);
     } catch (err) {
+      if (generation !== sessionGeneration) throw err;
       console.warn('[auth] Token refresh failed:', err.message);
       if (err instanceof FordRateLimitError) {
         setStatus(`Ford is rate limiting requests — retrying in ${formatRemaining(err.retryAfterMs)}`);
@@ -548,6 +561,7 @@ async function refreshData() {
     return;
   }
 
+  const generation = sessionGeneration;
   isRefreshing = true;
   updateFordRateLimitUI();
   setStatus('Updating...');
@@ -579,6 +593,7 @@ async function refreshData() {
         if (health) saveToCache('health', health);
       }
     } catch (err) {
+      if (generation !== sessionGeneration) return;
       console.warn('[refresh] primary calls failed:', err.message || err);
       if (!telemetry && !health) setStatus('Rate limited — showing cached data');
     }
@@ -592,19 +607,19 @@ async function refreshData() {
       try {
         wallbox = await apiCall(`/wallbox?vin=${vinCache}`);
         if (wallbox) saveToCache('wallbox', wallbox);
-      } catch (err) { console.warn('[wallbox]', err.message || err); }
+      } catch (err) { if (generation !== sessionGeneration) return; console.warn('[wallbox]', err.message || err); }
     }
     if (!departureTimes) {
       try {
         departureTimes = await apiCall(`/electric/departure-times?vin=${vinCache}`);
         if (departureTimes) saveToCache('departureTimes', departureTimes);
-      } catch (err) { console.warn('[departure]', err.message || err); }
+      } catch (err) { if (generation !== sessionGeneration) return; console.warn('[departure]', err.message || err); }
     }
     if (!chargeSchedules) {
       try {
         chargeSchedules = await apiCall(`/electric/charge-schedules?vin=${vinCache}`);
         if (chargeSchedules) saveToCache('chargeSchedules', chargeSchedules);
-      } catch (err) { console.warn('[chargeschedule]', err.message || err); }
+      } catch (err) { if (generation !== sessionGeneration) return; console.warn('[chargeschedule]', err.message || err); }
     }
 
     vehicleData = {
@@ -625,6 +640,7 @@ async function refreshData() {
     else setStatus('Updated just now');
     setEl('last-update', `Last updated: ${new Date().toLocaleTimeString()}`);
   } catch (err) {
+    if (generation !== sessionGeneration) return;
     console.error(err);
     setStatus('Error loading data');
   } finally {
@@ -1219,6 +1235,7 @@ function showDashboard() {
 }
 
 function logout() {
+  sessionGeneration += 1;
   clearTokens();
   clearCache();
   sessionStorage.removeItem('auth_state');
@@ -1247,3 +1264,4 @@ function showError(msg) {
   document.querySelector('.container').prepend(div);
   setTimeout(() => div.remove(), 8000);
 }
+
