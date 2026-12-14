@@ -38,16 +38,25 @@ test('DC charging power uses EVSE output even below 25 kW', () => {
   const value = decodeTelemetry({ metrics: {
     xevChargeStationPowerType: { value: 'DC_FAST' },
     xevBatteryChargeDisplayStatus: { value: 'CHARGING' },
-    xevEvseBatteryDcVoltageOutput: { value: 400 },
-    xevEvseBatteryDcCurrentOutput: { value: 25 },
+    xevEvseBatteryDcVoltageOutput: { value: 400, updateTime: '2026-12-14T12:00:00Z' },
+    xevEvseBatteryDcCurrentOutput: { value: 25, updateTime: '2026-12-14T12:00:00Z' },
     xevBatteryChargerVoltageOutput: { value: 1 },
     xevBatteryChargerCurrentOutput: { value: 1 }
-  } });
+  } }, Date.parse('2026-12-14T12:00:00Z'));
   assert.equal(value.powerKW, 10);
   assert.equal(value.isDC, true);
   assert.equal(value.charging, true);
   assert.equal(modeAllowsCharging('fast', value), true);
   assert.equal(modeAllowsCharging('allAC', value), false);
+});
+
+test('DC power is unknown when charger measurements are stale or missing timestamps', () => {
+  const metrics = { xevChargeStationPowerType: { value: 'DC_FAST' },
+    xevEvseBatteryDcVoltageOutput: { value: 400, updateTime: '2026-12-14T11:00:00Z' },
+    xevEvseBatteryDcCurrentOutput: { value: 25, updateTime: '2026-12-14T11:00:00Z' } };
+  assert.equal(decodeTelemetry({ metrics }, Date.parse('2026-12-14T12:00:00Z')).powerKW, null);
+  delete metrics.xevEvseBatteryDcVoltageOutput.updateTime;
+  assert.equal(decodeTelemetry({ metrics }, Date.parse('2026-12-14T12:00:00Z')).powerKW, null);
 });
 
 function makeEnv(values = {}, overrides = {}) {

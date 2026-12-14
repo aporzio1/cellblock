@@ -69,14 +69,18 @@ function numberValue(value) {
 
 function stringValue(value) { return typeof value === 'string' ? value.toUpperCase() : ''; }
 
-export function decodeTelemetry(body) {
+export function decodeTelemetry(body, now = Date.now()) {
   const metrics = body?.metrics || {};
   const displayStatus = stringValue(metricValue(metrics, 'xevBatteryChargeDisplayStatus'));
   const plugStatus = stringValue(metricValue(metrics, 'xevPlugChargerStatus'));
   const isDC = stringValue(metricValue(metrics, 'xevChargeStationPowerType')) === 'DC_FAST';
   const voltage = numberValue(metricValue(metrics, isDC ? 'xevEvseBatteryDcVoltageOutput' : 'xevBatteryChargerVoltageOutput'));
   const current = numberValue(metricValue(metrics, isDC ? 'xevEvseBatteryDcCurrentOutput' : 'xevBatteryChargerCurrentOutput'));
-  const powerKW = voltage !== null && current !== null && voltage >= 0 && current >= 0 ? (voltage * current) / 1000 : null;
+  const voltageTime = Date.parse(metrics?.xevEvseBatteryDcVoltageOutput?.updateTime);
+  const currentTime = Date.parse(metrics?.xevEvseBatteryDcCurrentOutput?.updateTime);
+  const freshDC = !isDC || (Number.isFinite(voltageTime) && Number.isFinite(currentTime) &&
+    Math.abs(voltageTime - currentTime) <= 300_000 && Math.abs(now - voltageTime) <= 300_000 && Math.abs(now - currentTime) <= 300_000);
+  const powerKW = freshDC && voltage !== null && current !== null && voltage >= 0 && current >= 0 ? (voltage * current) / 1000 : null;
   const explicitCharging = displayStatus === 'CHARGING' || displayStatus === 'IN_PROGRESS' ||
     plugStatus === 'CHARGING' || plugStatus === 'IN_PROGRESS';
   const explicitUnplugged = ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING', 'UNPLUGGED_STATUS'].includes(displayStatus) ||
@@ -267,7 +271,7 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
     await storeMonitoringError('invalidTelemetry');
     return;
   }
-  const telemetry = decodeTelemetry(body);
+  const telemetry = decodeTelemetry(body, now);
   const deliveryOwner = durableStorage ? await durableStorage.get(deliveryOwnerKey(installationID)) : null;
   const enrollmentRaw = deliveryOwner ? null : await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash));
   let enrollment;
