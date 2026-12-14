@@ -80,7 +80,7 @@ export function decodeTelemetry(body) {
     plugStatus === 'CHARGING' || plugStatus === 'IN_PROGRESS';
   const explicitUnplugged = ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING', 'UNPLUGGED_STATUS'].includes(displayStatus) ||
     ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING'].includes(plugStatus);
-  const sourceTimestamp = body?.timestamp || body?.sourceTimestamp || body?.lastUpdated || new Date().toISOString();
+  const sourceTimestamp = body?.updateTime || body?.timestamp || body?.sourceTimestamp || body?.lastUpdated || new Date().toISOString();
   return {
     charging: !explicitUnplugged && (explicitCharging || (powerKW !== null && powerKW >= MIN_CHARGING_POWER_KW)),
     powerKW,
