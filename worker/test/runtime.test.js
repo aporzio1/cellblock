@@ -52,10 +52,10 @@ test('real workerd route limits rotating vehicle and token on one installation',
     assert.equal((await call('/api/live-activities/tokens', token, { opaqueVehicleID: vehicle, apnsEnvironment: 'sandbox', tokenKind: 'activity', token: vehicle + '-token' }, 'PUT')).status, 200);
   }
   const responses = await Promise.all(['vehicle-a', 'vehicle-b'].map(opaqueVehicleID => call('/api/live-activities/test', token, { opaqueVehicleID, action: 'update' })));
-  assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
-  assert.equal(sends, 1);
-  assert.equal((await call('/api/live-activities/test', token, { opaqueVehicleID: 'vehicle-b', action: 'end' })).status, 200);
-  assert.equal(sends, 2);
+  assert.deepEqual(responses.map(r => r.status).sort(), [410, 410]);
+  assert.equal(sends, 0);
+  assert.equal((await call('/api/live-activities/test', token, { opaqueVehicleID: 'vehicle-b', action: 'end' })).status, 410);
+  assert.equal(sends, 0);
 });
 
 test('real workerd coordinator: stale index, opt-out, concurrency and retry', async t => {
@@ -131,3 +131,4 @@ test('real workerd coordinator: stale index, opt-out, concurrency and retry', as
   await other.run([key('b')], 3_120_000);
   assert.equal(sends, 4);
 });
+

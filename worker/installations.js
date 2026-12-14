@@ -16,7 +16,7 @@ const FORD_GARAGE_MAX_BODY_BYTES = 64 * 1024;
 // not hang the request, so the cancel is awaited only this long; the cancel
 // itself is still initiated deterministically.
 const FORD_GARAGE_CANCEL_TIMEOUT_MS = 1_000;
-import { decryptValue, encryptValue, sendAPNs, validateVIN } from './monitoring.js';
+import { encryptValue, validateVIN } from './monitoring.js';
 
 class BadRequest extends Error {}
 
@@ -406,6 +406,11 @@ function pathIdentifier(pathname, prefix) {
 async function enrollmentRecord(env, installationID, opaqueVehicleID) {
   const hash = await sha256(opaqueVehicleID);
   const key = vehicleKey(installationID, hash);
+  if (env.MONITORING_COORDINATOR) {
+    const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(hash));
+    const owner = await stub.readOwner(installationID);
+    if (owner) return { hash, key, record: owner.enrollment };
+  }
   const raw = await env.INSTALLATIONS.get(key);
   if (!raw) return { hash, key, record: null };
   try {
@@ -426,6 +431,15 @@ async function enroll(env, request) {
     const chargingMode = stringField(body, 'chargingMode', 64);
     const units = validUnits(optionalStringField(body, 'units', 16));
     const existing = await enrollmentRecord(env, credential.installationID, opaqueVehicleID);
+    if (env.MONITORING_COORDINATOR) {
+      const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(existing.hash));
+      const result = await stub.mutate({ operation: 'enroll', installationID: credential.installationID,
+        vehicleHash: existing.hash, enrollment: { subjectHash: credential.record.subjectHash,
+          opaqueVehicleIDHash: existing.hash, apnsEnvironment, chargingMode,
+          units: units ?? existing.record?.units ?? null } });
+      return response(env, request, result.status, result.status === 200
+        ? { status: 'enrolled', enrollmentID: result.enrollmentID } : { error: 'Coordinator busy' });
+    }
     const enrollmentID = existing.record?.enrollmentID || crypto.randomUUID();
     await env.INSTALLATIONS.put(existing.key, JSON.stringify({
       subjectHash: credential.record.subjectHash,
@@ -456,6 +470,12 @@ async function deleteEnrollment(env, request, pathname) {
     );
     const hash = await sha256(opaqueVehicleID);
     if (typeof env.INSTALLATIONS.delete !== 'function') return configurationError(env, request);
+    if (env.MONITORING_COORDINATOR) {
+      const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(hash));
+      const enrollmentID = new URL(request.url).searchParams.get('enrollmentID');
+      const result = await stub.mutate({ operation: 'revoke', installationID: credential.installationID, vehicleHash: hash, enrollmentID });
+      return response(env, request, result.status, {});
+    }
     await env.INSTALLATIONS.delete(vehicleKey(credential.installationID, hash));
     return response(env, request, 200, {});
   } catch (error) {
@@ -477,6 +497,27 @@ async function registerToken(env, request) {
     const activityID = optionalStringField(body, 'activityID', 256);
     const opaqueVehicleHash = await sha256(opaqueVehicleID);
     const tokenCiphertext = await encryptValue(token, env.INSTALLATION_ENCRYPTION_KEY);
+    if (body.enrollmentID !== undefined || body.sequence !== undefined) {
+      const enrollmentID = stringField(body, 'enrollmentID', 256);
+      if (!Number.isSafeInteger(body.sequence) || body.sequence < 1 ||
+          !['pushToStart', 'activity'].includes(tokenKind) ||
+          !['production', 'sandbox'].includes(apnsEnvironment) ||
+          (tokenKind === 'activity' && !activityID)) throw new BadRequest('Invalid ordered token registration');
+      if (!env.MONITORING_COORDINATOR) return response(env, request, 503, { error: 'Coordinator unavailable' });
+      const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(opaqueVehicleHash));
+      const result = await stub.mutate({ operation: 'token', installationID: credential.installationID,
+        vehicleHash: opaqueVehicleHash, enrollmentID,
+        token: { tokenKind, tokenVersionHash: await sha256(token), tokenCiphertext, apnsEnvironment,
+          activityID, sequence: body.sequence } });
+      return response(env, request, result.status, {});
+    }
+    if (env.MONITORING_COORDINATOR && ['pushToStart', 'activity'].includes(tokenKind)) {
+      const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(opaqueVehicleHash));
+      const result = await stub.mutate({ operation: 'legacyToken', installationID: credential.installationID,
+        vehicleHash: opaqueVehicleHash, token: { tokenKind, tokenVersionHash: await sha256(token),
+          tokenCiphertext, apnsEnvironment, activityID } });
+      return response(env, request, result.status, {});
+    }
     await env.INSTALLATIONS.put(
       `live-activity-token:${credential.installationID}:${opaqueVehicleHash}:${await sha256(tokenKind)}`,
       JSON.stringify({
@@ -510,6 +551,13 @@ async function updatePreferences(env, request, pathname) {
     const units = validUnits(optionalStringField(body, 'units', 16));
     const existing = await enrollmentRecord(env, credential.installationID, opaqueVehicleID);
     if (!existing.record) return response(env, request, 404, { error: 'Enrollment not found' });
+    if (env.MONITORING_COORDINATOR) {
+      const stub = env.MONITORING_COORDINATOR.get(env.MONITORING_COORDINATOR.idFromName(existing.hash));
+      const result = await stub.mutate({ operation: 'preferences', installationID: credential.installationID,
+        vehicleHash: existing.hash, enrollmentID: existing.record.enrollmentID,
+        preferences: { chargingMode, ...(units === undefined ? {} : { units }) } });
+      return response(env, request, result.status, units === undefined ? { chargingMode } : { chargingMode, units });
+    }
     await env.INSTALLATIONS.put(existing.key, JSON.stringify({
       ...existing.record,
       chargingMode,
@@ -594,75 +642,13 @@ async function authorize(env, request) {
   }
 }
 
-async function testLiveActivity(env, request, fetchImpl) {
+// Synthetic pushes share production identity and can end real activities.
+// Fail closed until diagnostics have an isolated end-to-end identity.
+async function testLiveActivity(env, request) {
   if (!hasKv(env)) return configurationError(env, request);
   const credential = await installationCredentialFromBearer(env, request);
   if (credential.error) return credential.error;
-  try {
-    const body = await readJson(request);
-    const opaqueVehicleID = stringField(body, 'opaqueVehicleID', 512);
-    if (!['start', 'update', 'end'].includes(body.action)) throw new BadRequest('Invalid action');
-    const enrollment = await enrollmentRecord(env, credential.installationID, opaqueVehicleID);
-    if (!enrollment.record?.enrollmentID) return response(env, request, 409, { error: 'Not enrolled' });
-    const kind = body.action === 'start' ? 'pushToStart' : 'activity';
-    const key = `live-activity-token:${credential.installationID}:${enrollment.hash}:${await sha256(kind)}`;
-    const raw = await env.INSTALLATIONS.get(key);
-    if (!raw) return response(env, request, 409, { error: kind === 'activity' ? 'noActivityToken' : 'noPushToStartToken' });
-    let tokenRecord, token;
-    try {
-      tokenRecord = JSON.parse(raw);
-      token = await decryptValue(tokenRecord.tokenCiphertext, env.INSTALLATION_ENCRYPTION_KEY);
-    } catch {
-      return response(env, request, 503, { error: 'Stored activity token unavailable' });
-    }
-    if (!['production', 'sandbox'].includes(tokenRecord.apnsEnvironment)) {
-      return response(env, request, 503, { error: 'Invalid APNs environment' });
-    }
-    // The app sends no request ID: identical deliberate tests and replays are
-    // indistinguishable. Bound duplicates instead of permanently rejecting them.
-    // Bound each installation as well as token and vehicle across installations;
-    // both vehicle IDs and APNs tokens are caller-controlled and can rotate.
-    // Reservations are atomic per object, not across objects; a later denial
-    // can consume earlier budgets for 30 seconds.
-    let limit;
-    try {
-      const namespace = env.FORD_RATE_LIMITER;
-      const identities = [
-        `synthetic:installation:${credential.installationID}:${body.action}`,
-        `synthetic:token:${await sha256(token)}:${body.action}`,
-        `synthetic:vehicle:${enrollment.hash}:${body.action}`
-      ];
-      for (const identity of identities) {
-        const id = namespace.idFromName(await sha256(identity));
-        limit = await namespace.get(id).allow();
-        if (typeof limit?.allowed !== 'boolean' || !Number.isFinite(limit.retryAfterMs)) throw new Error('Invalid limiter response');
-        if (!limit.allowed) break;
-      }
-    } catch {
-      return response(env, request, 503, { error: 'Synthetic test limiter unavailable' });
-    }
-    if (!limit.allowed) {
-      const retryAfter = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
-      const result = response(env, request, 429, { error: 'Synthetic test rate limit exceeded', retryAfter });
-      result.headers.set('Retry-After', String(retryAfter));
-      result.headers.set('Access-Control-Expose-Headers', 'Retry-After');
-      return result;
-    }
-    const now = Date.now();
-    const telemetry = { charging: body.action !== 'end', powerKW: 7.4, socPercent: 42,
-      rangeKm: null, etaMinutes: 97, sourceTimestamp: new Date(now).toISOString() };
-    const state = { enrollmentID: enrollment.record.enrollmentID, units: enrollment.record.units, startedAt: now - 60000 };
-    const result = await sendAPNs(env, tokenRecord.apnsEnvironment, token, body.action, telemetry, state, now, fetchImpl);
-    if (result.outcome === 'sent') {
-      // Do not delete on successful end: a concurrent token registration can
-      // replace this KV key while APNs is in flight; KV has no compare-delete.
-      return response(env, request, 200, { action: body.action, results: [{ status: result.status, reason: null }] });
-    }
-    return response(env, request, 502, { error: result.outcome, ...(result.status ? { status: result.status } : {}) });
-  } catch (error) {
-    if (error instanceof BadRequest) return response(env, request, 400, { error: error.message });
-    throw error;
-  }
+  return response(env, request, 410, { error: 'Synthetic Live Activity tests are disabled' });
 }
 
 // options.fetchImpl is a test seam (same pattern as runScheduledMonitoring);
@@ -709,3 +695,4 @@ export async function handleInstallationRequest(request, env, options = {}) {
 }
 
 export { REGISTERED_REDIRECT_URI };
+

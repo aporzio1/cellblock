@@ -5,6 +5,7 @@ const FORD_TOKEN_URL = 'https://api.vehicle.ford.com/dah2vb2cprod.onmicrosoft.co
 const FORD_DATA_PROXY_BASE = 'https://proxy.cellblock.cc/api/data';
 const REGISTERED_REDIRECT_URI = 'https://cellblock.cc/';
 const AUTHORIZATION_INDEX_KEY = 'ford-authorization-index';
+import { deliveryOwnerKey, mutateDelivery } from './delivery-state.js';
 const MIN_CHARGING_POWER_KW = 0.5;
 const FAST_CHARGING_POWER_KW = 25;
 
@@ -215,6 +216,15 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
   };
   if (record?.status === 'reauthorizationRequired') return;
   if (!record?.refreshTokenCiphertext || !record?.vinCiphertext || !record?.opaqueVehicleIDHash) return;
+  // Check enrollment before exchanging credentials or contacting Ford. The
+  // coordinator's durable state is authoritative once it has been created.
+  const ownerBeforePoll = durableStorage ? await durableStorage.get(deliveryOwnerKey(installationID)) : null;
+  let enrollmentBeforePoll = ownerBeforePoll?.enrollment;
+  if (!ownerBeforePoll) {
+    try { enrollmentBeforePoll = JSON.parse(await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash)) || 'null'); }
+    catch { return; }
+  }
+  if (!enrollmentBeforePoll?.enrollmentID) return;
   let refreshToken;
   let vin;
   try {
@@ -253,10 +263,11 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
     return;
   }
   const telemetry = decodeTelemetry(body);
-  const enrollmentRaw = await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash));
-  if (!enrollmentRaw) return;
+  const deliveryOwner = durableStorage ? await durableStorage.get(deliveryOwnerKey(installationID)) : null;
+  const enrollmentRaw = deliveryOwner ? null : await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash));
   let enrollment;
-  try { enrollment = JSON.parse(enrollmentRaw); } catch { return; }
+  if (deliveryOwner) enrollment = deliveryOwner.enrollment;
+  else { try { enrollment = JSON.parse(enrollmentRaw || 'null'); } catch { return; } }
   if (typeof enrollment?.enrollmentID !== 'string' || !enrollment.enrollmentID ||
       !['production', 'sandbox'].includes(enrollment.apnsEnvironment) ||
       !['both', 'fast', 'allAC', 'home'].includes(enrollment.chargingMode)) return;
@@ -273,8 +284,15 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
     ((telemetry.socPercent !== null && telemetry.socPercent !== previous.socPercent) ||
       (telemetry.etaMinutes !== null && telemetry.etaMinutes !== previous.etaMinutes) ||
       powerChanged);
-  const event = started ? 'start' : ended ? 'end' : meaningfulUpdate ? 'update' : null;
+  const invalidated = deliveryOwner?.tokens?.activity?.invalidated;
+  const recovering = charging && invalidated && (durable?.recoveryAttempts || 0) < 1 && now - invalidated >= 900_000;
+  const event = started || recovering ? 'start' : ended ? 'end' : meaningfulUpdate ? 'update' : null;
   const nextState = { ...current, startedAt: started ? new Date(now).toISOString() : previous.startedAt };
+  if (ended && invalidated) {
+    await durableStorage.put({ [durableKey]: { lastState: nextState, pending: null, recoveryAttempts: 0 }, activeOwner: null });
+    await updateAuthorization(env, key, record, { lastState: nextState });
+    return;
+  }
   if (!event) {
     if (durable?.pending) await durableStorage.put({ [durableKey]: { ...durable, pending: null },
       activeOwner: previous.charging ? { key, enrollmentID: enrollment.enrollmentID } : null });
@@ -285,6 +303,10 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
   const tokenRaw = await env.INSTALLATIONS.get(await tokenKey(installationID, record.opaqueVehicleIDHash, kind));
   let tokenRecord;
   try { tokenRecord = tokenRaw ? JSON.parse(tokenRaw) : null; } catch { tokenRecord = null; }
+  if (deliveryOwner?.legacyDisabled) tokenRecord = null;
+  // Once an ordered client registers a kind, legacy KV writes cannot replace it.
+  if (deliveryOwner?.tokens?.[kind]) tokenRecord = deliveryOwner.tokens[kind];
+  if (tokenRecord?.invalidated || tokenRecord?.retired) tokenRecord = null;
   let token;
   try { token = tokenRecord?.tokenCiphertext ? await decryptValue(tokenRecord.tokenCiphertext, env.INSTALLATION_ENCRYPTION_KEY) : null; } catch { token = null; }
   if (tokenRecord?.apnsEnvironment !== enrollment.apnsEnvironment) token = null;
@@ -296,12 +318,14 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
     const pending = old?.event === event && now - old.windowStart < 900_000
       ? old : { event, windowStart: now, attempts: 0 };
     if (pending.attempts >= 3) return;
-    await durableStorage.put({ [durableKey]: { ...durable, pending: { ...pending, attempts: pending.attempts + 1 } },
+    await durableStorage.put({ [durableKey]: { ...durable,
+      recoveryAttempts: (durable?.recoveryAttempts || 0) + (recovering ? 1 : 0),
+      pending: { ...pending, attempts: pending.attempts + 1 } },
       activeOwner: { key, enrollmentID: enrollment.enrollmentID } });
   }
-  // Revalidate immediately before dispatch. KV remains eventually consistent,
-  // so this cannot make concurrent opt-outs linearizable.
-  if (await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash)) !== enrollmentRaw) return;
+  // Durable owners are protected by the coordinator guard. Legacy KV-only
+  // owners still need revalidation, which cannot make opt-outs linearizable.
+  if (!deliveryOwner && await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash)) !== enrollmentRaw) return;
   let result;
   try {
     result = await sendAPNs(env, enrollment.apnsEnvironment, token, event, { ...telemetry, charging }, { ...nextState, enrollmentID: enrollment.enrollmentID, units: enrollment.units }, now, fetchImpl);
@@ -314,15 +338,49 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
     if (durableStorage) {
       // Atomically commit the delivery and its owner; stale KV must not select
       // a different registration and issue another start for the same vehicle.
-      await durableStorage.put({ [durableKey]: { lastState: nextState, pending: null },
+      const retiredOwner = event === 'end' && tokenRecord ? (deliveryOwner || { enrollment, tokens: {} }) : null;
+      if (retiredOwner) retiredOwner.tokens.activity = { ...tokenRecord, tokenVersionHash: tokenRecord.tokenVersionHash || tokenRecord.tokenHash, retired: true };
+      await durableStorage.put({ ...(retiredOwner ? { [deliveryOwnerKey(installationID)]: retiredOwner } : {}), [durableKey]: { lastState: nextState, pending: null,
+        recoveryAttempts: charging ? (durable?.recoveryAttempts || 0) + (recovering ? 1 : 0) : 0 },
         activeOwner: charging ? { key, enrollmentID: enrollment.enrollmentID } : null });
     }
     await updateAuthorization(env, key, record, { lastState: nextState, lastSourceTimestamp: telemetry.sourceTimestamp, monitoringError: null });
   } else if (result.outcome === 'invalidToken') {
+    if (durableStorage && tokenRecord) {
+      // The coordinator holds its mutation guard across this send. Legacy KV
+      // records are copied as tombstones, preventing their later resurrection.
+      const currentOwner = await durableStorage.get(deliveryOwnerKey(installationID));
+      const owner = currentOwner || { enrollment, tokens: {} };
+      const currentToken = owner.tokens[kind];
+      const attemptedHash = tokenRecord.tokenVersionHash || tokenRecord.tokenHash;
+      if (attemptedHash && (!currentToken ||
+          (currentToken.tokenVersionHash || currentToken.tokenHash) === attemptedHash)) {
+        owner.tokens[kind] = { ...tokenRecord, tokenVersionHash: attemptedHash, invalidated: now };
+        await durableStorage.put(deliveryOwnerKey(installationID), owner);
+      }
+      if (event === 'end') {
+        await durableStorage.put({ [durableKey]: { lastState: nextState, pending: null, recoveryAttempts: 0 }, activeOwner: null });
+        await updateAuthorization(env, key, record, { lastState: nextState });
+      }
+    }
     // KV cannot compare-and-delete: a registration could have rotated the
     // token after this send began. Preserve it rather than deleting the new one.
     await updateAuthorization(env, key, record, { monitoringError: { code: 'apnsUnregistered', updatedAt: now, status: result.status, reason: result.reason } });
   } else {
+    if (durableStorage && result.status && [500, 502, 503, 504].includes(result.status)) {
+      // APNs returned a transient server status: the push was not accepted,
+      // so return the reserved attempt. A failed recovery must not permanently
+      // consume the session's replacement allowance; ambiguous network throws
+      // (no status) keep their reservation to bound duplicate starts.
+      const reserved = await durableStorage.get(durableKey);
+      const pending = reserved?.pending?.event === event && now - reserved.pending.windowStart < 900_000 ? reserved.pending : null;
+      const attempts = Math.max(0, (pending?.attempts || 1) - 1);
+      await durableStorage.put({ [durableKey]: {
+        ...reserved,
+        pending: attempts > 0 ? { ...pending, attempts } : null,
+        recoveryAttempts: recovering ? Math.max(0, (reserved?.recoveryAttempts || 1) - 1) : reserved?.recoveryAttempts || 0 },
+        activeOwner: previous.charging ? { key, enrollmentID: enrollment.enrollmentID } : null });
+    }
     await updateAuthorization(env, key, record, { monitoringError: { code: result.outcome, updatedAt: now, status: result.status, reason: result.reason } });
   }
 }
@@ -331,7 +389,7 @@ async function monitorAuthorization(env, key, record, fetchImpl, now, durableSto
 // start token is on record — the only registration that can actually receive a
 // Live Activity push. A stale re-registration shares the vehicle's rate budget
 // but can never deliver, so polling it first would silently drop the event.
-async function chooseDeliverable(env, group) {
+async function chooseDeliverable(env, group, storage = null) {
   // Prefer an active registration with an activity token, so its end/update
   // is not starved by a dormant registration's push-to-start token.
   for (const kind of ['activity', 'pushToStart']) for (const candidate of group) {
@@ -340,13 +398,14 @@ async function chooseDeliverable(env, group) {
     if (kind === 'activity' && !record?.lastState?.charging) continue;
     if (record?.status !== 'authorized' || !record.refreshTokenCiphertext || !record.vinCiphertext || !record.opaqueVehicleIDHash) continue;
     try {
-      const enrollment = JSON.parse(await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash)) || 'null');
-      const tokenRecord = JSON.parse(await env.INSTALLATIONS.get(
+      const owner = storage ? await storage.get(deliveryOwnerKey(installationID)) : null;
+      const enrollment = owner ? owner.enrollment : JSON.parse(await env.INSTALLATIONS.get(enrollmentKey(installationID, record.opaqueVehicleIDHash)) || 'null');
+      const tokenRecord = owner?.tokens?.[kind] || (owner?.legacyDisabled ? null : JSON.parse(await env.INSTALLATIONS.get(
         await tokenKey(installationID, record.opaqueVehicleIDHash, kind)
-      ) || 'null');
+      ) || 'null'));
       if (!enrollment?.enrollmentID || !['production', 'sandbox'].includes(enrollment.apnsEnvironment) ||
           !['both', 'fast', 'allAC', 'home'].includes(enrollment.chargingMode) ||
-          tokenRecord?.apnsEnvironment !== enrollment.apnsEnvironment || !tokenRecord.tokenCiphertext) continue;
+          tokenRecord?.invalidated || tokenRecord?.retired || tokenRecord?.apnsEnvironment !== enrollment.apnsEnvironment || !tokenRecord.tokenCiphertext) continue;
       if (await decryptValue(tokenRecord.tokenCiphertext, env.INSTALLATION_ENCRYPTION_KEY)) return candidate;
     } catch {
       // KV can be temporarily inconsistent; never delete or modify candidates.
@@ -357,6 +416,15 @@ async function chooseDeliverable(env, group) {
 
 // Set the guard before any await. Concurrent cron calls skip rather than queue.
 export class MonitoringCoordinatorCore {
+  async readOwner(installationID) { return await this.storage.get(deliveryOwnerKey(installationID)) || null; }
+
+  async mutate(command) {
+    if (this.busy) return { status: 503 };
+    this.busy = true;
+    try { return await mutateDelivery(this.storage, this.env, command); }
+    finally { this.busy = false; }
+  }
+
   constructor(storage, env, fetchImpl = fetch) {
     this.storage = storage;
     this.env = env;
@@ -393,8 +461,12 @@ export class MonitoringCoordinatorCore {
         const id = active.key.slice('ford-authorization:'.length);
         const vehicleHash = chosen?.record.opaqueVehicleIDHash || group[0]?.record.opaqueVehicleIDHash;
         let enrollment;
-        const enrollmentRaw = vehicleHash ? await this.env.INSTALLATIONS.get(enrollmentKey(id, vehicleHash)) : null;
-        try { enrollment = JSON.parse(enrollmentRaw || 'null'); } catch { /* malformed */ }
+        const owner = await this.storage.get(deliveryOwnerKey(id));
+        if (owner) enrollment = owner.enrollment;
+        else {
+          const enrollmentRaw = vehicleHash ? await this.env.INSTALLATIONS.get(enrollmentKey(id, vehicleHash)) : null;
+          try { enrollment = JSON.parse(enrollmentRaw || 'null'); } catch { /* malformed */ }
+        }
         const available = chosen && chosen.record.status === 'authorized' && enrollment?.enrollmentID === active.enrollmentID;
         if (available) {
           if (active.unavailableSince != null) await this.storage.put('activeOwner', { key: active.key, enrollmentID: active.enrollmentID });
@@ -410,7 +482,7 @@ export class MonitoringCoordinatorCore {
           chosen = null;
         }
       }
-      if (!chosen) chosen = group.length === 1 ? group[0] : await chooseDeliverable(this.env, group);
+      if (!chosen) chosen = group.length === 1 ? group[0] : await chooseDeliverable(this.env, group, this.storage);
       if (chosen) await monitorAuthorization(this.env, chosen.key, chosen.record, this.fetchImpl, now, this.storage);
       return { skipped: false };
     } finally {
@@ -465,3 +537,4 @@ export async function runScheduledMonitoring(env, options = {}) {
     }
   }
 }
+

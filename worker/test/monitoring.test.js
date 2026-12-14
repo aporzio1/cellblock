@@ -71,6 +71,28 @@ async function enrolledEnvironment(chargingMode = 'home', overrides = {}) {
   return { targetEnv, installationID: bootstrap.installationID, token: bootstrap.token };
 }
 
+test('revoking enrollment stops Ford requests even when authorization remains', async () => {
+  const { targetEnv, token } = await enrolledEnvironment();
+  const result = await handleInstallationRequest(request('/api/live-activities/enroll/opaque-vehicle', { method: 'DELETE', token }), targetEnv);
+  assert.equal(result.status, 200);
+  const calls = [];
+  await runScheduledMonitoring(targetEnv, { fetchImpl: async url => { calls.push(String(url)); return new Response('{}'); } });
+  assert.deepEqual(calls, []);
+});
+
+test('coordinator honors revoked owner even when KV still has an enrollment', async () => {
+  const { targetEnv, installationID } = await enrolledEnvironment();
+  const key = `ford-authorization:${installationID}`;
+  const record = JSON.parse(await targetEnv.INSTALLATIONS.get(key));
+  const storage = new MemoryKV();
+  await storage.put(`delivery-owner:${installationID}`, { enrollment: null, tokens: {}, legacyDisabled: true });
+  const calls = [];
+  const coordinator = new MonitoringCoordinatorCore(storage, targetEnv, async url => { calls.push(String(url)); return new Response('{}'); });
+  await coordinator.run([key], Date.now());
+  assert.ok(await targetEnv.INSTALLATIONS.get(`live-activity:${installationID}:${record.opaqueVehicleIDHash}`));
+  assert.deepEqual(calls, []);
+});
+
 test('scheduled monitoring is isolated when one authorization fails', async () => {
   const env = makeEnv({
     'ford-authorization:bad': JSON.stringify({ opaqueVehicleIDHash: 'missing', refreshTokenCiphertext: '{}' }),
@@ -526,3 +548,4 @@ test('successful start remains deduplicated after coordinator restart with stale
   await new MonitoringCoordinatorCore(storage, targetEnv, fakeFetch).run([key], 1_060_000);
   assert.equal(sends, 1);
 });
+
