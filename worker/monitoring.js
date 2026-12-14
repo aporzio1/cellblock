@@ -81,7 +81,8 @@ export function decodeTelemetry(body) {
     plugStatus === 'CHARGING' || plugStatus === 'IN_PROGRESS';
   const explicitUnplugged = ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING', 'UNPLUGGED_STATUS'].includes(displayStatus) ||
     ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING'].includes(plugStatus);
-  const sourceTimestamp = body?.updateTime || body?.timestamp || body?.sourceTimestamp || body?.lastUpdated || new Date().toISOString();
+  const sourceTimestamp = body?.updateTime || body?.timestamp || body?.sourceTimestamp || body?.lastUpdated || null;
+  const sourceMilliseconds = typeof sourceTimestamp === 'number' ? sourceTimestamp : Date.parse(sourceTimestamp);
   return {
     charging: !explicitUnplugged && (explicitCharging || (powerKW !== null && powerKW >= MIN_CHARGING_POWER_KW)),
     isDC,
@@ -89,7 +90,7 @@ export function decodeTelemetry(body) {
     socPercent: numberValue(metricValue(metrics, 'xevBatteryStateOfCharge')),
     rangeKm: numberValue(metricValue(metrics, 'xevBatteryRange')),
     etaMinutes: numberValue(metricValue(metrics, 'xevBatteryTimeToFullCharge')),
-    sourceTimestamp: typeof sourceTimestamp === 'string' ? sourceTimestamp : new Date(sourceTimestamp).toISOString()
+    sourceTimestamp: Number.isFinite(sourceMilliseconds) && Math.abs(sourceMilliseconds) <= 8.64e15 ? new Date(sourceMilliseconds).toISOString() : null
   };
 }
 
@@ -159,6 +160,7 @@ function contentState(telemetry, state, now, units) {
     if (!Number.isFinite(milliseconds)) return (now - 978307200000) / 1000;
     return (milliseconds > 10_000_000_000 ? milliseconds / 1000 : milliseconds) - 978307200;
   };
+  const sourceMs = typeof telemetry.sourceTimestamp === 'number' ? telemetry.sourceTimestamp : Date.parse(telemetry.sourceTimestamp);
   return {
     phase: telemetry.charging ? 'active' : 'completed',
     powerKW: telemetry.charging ? telemetry.powerKW : null,
@@ -167,7 +169,7 @@ function contentState(telemetry, state, now, units) {
     timeToFullMinutes: telemetry.etaMinutes === null ? null : Math.round(telemetry.etaMinutes),
     startedAt: swiftDate(state.startedAt || now),
     lastSourceUpdatedAt: swiftDate(telemetry.sourceTimestamp),
-    isStale: false,
+    isStale: !Number.isFinite(sourceMs) || Math.abs(now - sourceMs) > 900_000,
     units: VALID_UNITS.has(units) ? units : null
   };
 }
