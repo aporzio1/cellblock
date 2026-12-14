@@ -4,7 +4,7 @@ import { webcrypto } from 'node:crypto';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
-import { runScheduledMonitoring, MonitoringCoordinatorCore } from '../monitoring.js';
+import { runScheduledMonitoring, MonitoringCoordinatorCore, decodeTelemetry } from '../monitoring.js';
 import { handleInstallationRequest } from '../installations.js';
 
 class MemoryKV {
@@ -23,6 +23,11 @@ class MemoryKV {
     return { keys: page.map(name => ({ name })), list_complete: !next, cursor: next };
   }
 }
+
+test('monitoring uses Ford updateTime as the source timestamp', () => {
+  const value = decodeTelemetry({ updateTime: '2026-11-16T12:00:00Z', metrics: {} });
+  assert.equal(value.sourceTimestamp, '2026-11-16T12:00:00Z');
+});
 
 function makeEnv(values = {}, overrides = {}) {
   return {
