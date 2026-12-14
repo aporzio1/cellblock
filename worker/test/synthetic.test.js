@@ -52,122 +52,17 @@ async function register(env, credential, kind, value, vehicle = 'vehicle') {
 }
 const path = '/api/live-activities/test';
 
-test('synthetic route authenticates, validates, isolates installations and requires enrollment and correct token', async () => {
+test('synthetic push route authenticates and stays disabled without making network calls', async () => {
   const { env, token } = await setup();
   assert.equal((await handleInstallationRequest(req(path, null, {}), env)).status, 401);
   assert.equal((await handleInstallationRequest(req(path, 'invalid', {}), env)).status, 401);
-  assert.equal((await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action: 'oops' }), env)).status, 400);
-  assert.equal((await handleInstallationRequest(req(path, token, { action: 'start' }), env)).status, 400);
-  assert.equal((await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'other', action: 'start' }), env)).status, 409);
-  const other = await (await handleInstallationRequest(req('/api/installations/bootstrap', 'ford', {}), env, { fetchImpl: garage })).json();
-  assert.equal((await handleInstallationRequest(req(path, other.token, { opaqueVehicleID: 'vehicle', action: 'start' }), env)).status, 409);
-  const missing = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action: 'update' }), env);
-  assert.equal(missing.status, 409); assert.equal((await missing.json()).error, 'noActivityToken');
-  const missingStart = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action: 'start' }), env);
-  assert.equal((await missingStart.json()).error, 'noPushToStartToken');
-  assert.equal((await handleInstallationRequest(req(path, token, undefined, 'GET'), env)).status, 404);
-});
-
-test('synthetic actions send only to corresponding APNs token without Ford or authorization-state changes', async () => {
-  const { env, token } = await setup();
-  await register(env, token, 'pushToStart', 'start-token'); await register(env, token, 'activity', 'activity-token');
-  const before = new Map(env.INSTALLATIONS.values); const calls = [];
-  for (const action of ['start', 'update', 'end']) {
-    const r = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action }), env,
-      { fetchImpl: async (url, options) => { calls.push({ url, options }); return new Response(null, { status: 200 }); } });
-    assert.equal(r.status, 200); assert.equal((await r.json()).action, action);
-  }
-  assert.deepEqual(env.INSTALLATIONS.values, before);
-  for (let i = 0; i < calls.length; i++) {
-    assert.equal(calls[i].url, `https://api.sandbox.push.apple.com/3/device/${i === 0 ? 'start-token' : 'activity-token'}`);
-    const aps = JSON.parse(calls[i].options.body).aps;
-    assert.equal(aps.event, ['start', 'update', 'end'][i]); assert.equal(aps['content-state'].units, 'metric');
-    assert.equal(aps['content-state'].phase, i === 2 ? 'completed' : 'active');
-    if (i === 0) assert.equal(aps['attributes-type'], 'ChargingActivityAttributes');
-  }
-});
-
-test('parallel replays reserve once, isolate actions and fail closed on limiter errors', async () => {
-  const { env, token } = await setup();
-  await register(env, token, 'activity', 'activity-token');
-  let calls = 0;
-  const fetchImpl = async () => { calls++; return new Response(null, { status: 200 }); };
-  const send = action => handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action }), env, { fetchImpl });
-  const responses = await Promise.all(Array.from({ length: 20 }, () => send('update')));
-  assert.equal(responses.filter(r => r.status === 200).length, 1);
-  assert.equal(responses.filter(r => r.status === 429).length, 19);
-  assert.ok(Number(responses.find(r => r.status === 429).headers.get('Retry-After')) > 0);
-  assert.equal(calls, 1);
-  assert.equal((await send('end')).status, 200);
-  assert.equal(calls, 2);
-  // Expiry permits an intentional repeat without changing the app contract.
-  for (const bucket of env.FORD_RATE_LIMITER.buckets.values()) {
-    bucket.ctx.storage.kv.put('nextAllowedAt', Date.now() - 1);
-  }
-  assert.equal((await send('update')).status, 200);
-  assert.equal(calls, 3);
-  env.FORD_RATE_LIMITER = null;
-  assert.equal((await send('end')).status, 503);
-  assert.equal(calls, 3);
-});
-
-test('shared vehicle and token budgets stop concurrent multi-installation and identifier rotation', async () => {
-  const { env, token } = await setup();
-  const other = await (await handleInstallationRequest(req('/api/installations/bootstrap', 'another-ford-token', {}), env, { fetchImpl: garage })).json();
-  for (const vehicle of ['vehicle', 'other-vehicle']) {
-    assert.equal((await handleInstallationRequest(req('/api/live-activities/enroll', other.token,
-      { opaqueVehicleID: vehicle, apnsEnvironment: 'sandbox', chargingMode: 'both' }), env)).status, 200);
-  }
-  await register(env, token, 'activity', 'shared-token');
-  await register(env, other.token, 'activity', 'shared-token', 'other-vehicle');
-  await register(env, other.token, 'activity', 'different-token');
-  let calls = 0;
-  const fetchImpl = async () => { calls++; return new Response(null, { status: 200 }); };
-  const send = (credential, vehicle) => handleInstallationRequest(req(path, credential,
-    { opaqueVehicleID: vehicle, action: 'update' }), env, { fetchImpl });
-  const results = await Promise.all([send(token, 'vehicle'), send(other.token, 'vehicle')]);
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 429]);
-  assert.equal(calls, 1);
-  // On a fresh budget, changing both installation and vehicle cannot evade
-  // the token bucket, and changing token cannot evade the vehicle bucket.
-  env.FORD_RATE_LIMITER = new Limiter();
-  assert.equal((await send(token, 'vehicle')).status, 200);
-  assert.equal((await send(other.token, 'other-vehicle')).status, 429);
-  assert.equal((await send(other.token, 'vehicle')).status, 429);
-  assert.equal(calls, 2);
-  // Independent action budgets permit a normal update/end sequence.
-  const end = await handleInstallationRequest(req(path, other.token,
-    { opaqueVehicleID: 'vehicle', action: 'end' }), env, { fetchImpl });
-  assert.equal(end.status, 200);
-});
-
-test('one installation cannot evade its budget by rotating both vehicle and token', async () => {
-  const { env, token } = await setup();
-  assert.equal((await handleInstallationRequest(req('/api/live-activities/enroll', token,
-    { opaqueVehicleID: 'rotated', apnsEnvironment: 'sandbox', chargingMode: 'both' }), env)).status, 200);
-  await register(env, token, 'activity', 'first-token');
-  await register(env, token, 'activity', 'second-token', 'rotated');
-  let calls = 0;
-  const fetchImpl = async () => { calls++; return new Response(null, { status: 200 }); };
-  const send = (vehicle, action) => handleInstallationRequest(req(path, token,
-    { opaqueVehicleID: vehicle, action }), env, { fetchImpl });
-  const results = await Promise.all([send('vehicle', 'update'), send('rotated', 'update')]);
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 429]);
-  assert.equal(calls, 1);
-  assert.equal((await send('rotated', 'end')).status, 200);
-  assert.equal(calls, 2);
-});
-
-test('APNs rejection and network failures are not reported as success or leak reason', async () => {
-  const { env, token } = await setup(); await register(env, token, 'activity', 'activity-token');
   const before = new Map(env.INSTALLATIONS.values);
-  for (const code of [400, 410, 500]) {
-    env.FORD_RATE_LIMITER = new Limiter();
-    const r = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action: 'update' }), env,
-      { fetchImpl: async () => new Response(JSON.stringify({ reason: 'sensitive' }), { status: code }) });
-    assert.equal(r.status, 502); const body = await r.text(); assert.ok(!body.includes('sensitive'));
+  let calls = 0;
+  for (const action of ['start', 'update', 'end']) {
+    const result = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action }), env,
+      { fetchImpl: async () => { calls++; return new Response(null, { status: 200 }); } });
+    assert.equal(result.status, 410);
   }
-  const r = await handleInstallationRequest(req(path, token, { opaqueVehicleID: 'vehicle', action: 'end' }), env,
-    { fetchImpl: async () => { throw new Error('network'); } });
-  assert.equal(r.status, 502); assert.deepEqual(env.INSTALLATIONS.values, before);
+  assert.equal(calls, 0);
+  assert.deepEqual(env.INSTALLATIONS.values, before);
 });
