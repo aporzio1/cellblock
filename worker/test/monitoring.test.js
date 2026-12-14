@@ -4,7 +4,7 @@ import { webcrypto } from 'node:crypto';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
-import { runScheduledMonitoring, MonitoringCoordinatorCore, decodeTelemetry } from '../monitoring.js';
+import { runScheduledMonitoring, MonitoringCoordinatorCore, decodeTelemetry, modeAllowsCharging } from '../monitoring.js';
 import { handleInstallationRequest } from '../installations.js';
 
 class MemoryKV {
@@ -27,6 +27,22 @@ class MemoryKV {
 test('monitoring uses Ford updateTime as the source timestamp', () => {
   const value = decodeTelemetry({ updateTime: '2026-11-16T12:00:00Z', metrics: {} });
   assert.equal(value.sourceTimestamp, '2026-11-16T12:00:00Z');
+});
+
+test('DC charging power uses EVSE output even below 25 kW', () => {
+  const value = decodeTelemetry({ metrics: {
+    xevChargeStationPowerType: { value: 'DC_FAST' },
+    xevBatteryChargeDisplayStatus: { value: 'CHARGING' },
+    xevEvseBatteryDcVoltageOutput: { value: 400 },
+    xevEvseBatteryDcCurrentOutput: { value: 25 },
+    xevBatteryChargerVoltageOutput: { value: 1 },
+    xevBatteryChargerCurrentOutput: { value: 1 }
+  } });
+  assert.equal(value.powerKW, 10);
+  assert.equal(value.isDC, true);
+  assert.equal(value.charging, true);
+  assert.equal(modeAllowsCharging('fast', value), true);
+  assert.equal(modeAllowsCharging('allAC', value), false);
 });
 
 function makeEnv(values = {}, overrides = {}) {
