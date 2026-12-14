@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CellBlock</title>
 <link rel="stylesheet" href="style.css">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://proxy.cellblock.cc; img-src 'self' data: https://build.ford.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://proxy.cellblock.cc; img-src 'self' data: https://build.ford.com; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'">
 </head>
 <body>
 <div class="container">
@@ -14,8 +14,8 @@
     <div class="logo">⚡ CellBlock</div>
     <div id="status-bar">
       <span id="connection-status">Connecting...</span>
-      <button id="login-btn" onclick="startLogin()">Login with Ford</button>
-      <button id="logout-btn" onclick="logout()" style="display:none;">Logout</button>
+      <button id="login-btn" data-action="login">Login with Ford</button>
+      <button id="logout-btn" data-action="logout" style="display:none;">Logout</button>
     </div>
   </header>
 
@@ -24,14 +24,14 @@
     <div class="login-card">
       <h1>Your EV</h1>
       <p>View battery health, tire pressure, charge status, and more — the data FordPass hides.</p>
-      <button class="btn-primary" onclick="startLogin()">Login with Ford</button>
+      <button class="btn-primary" data-action="login">Login with Ford</button>
       <p class="note">No accounts stored. Tokens live in your browser only.</p>
 
       <details class="manual-token" id="manual-token-section">
         <summary>Have an access token already? (dev/testing)</summary>
         <p class="note">Paste a raw access token, or the full JSON response from a manual token exchange (e.g. via Postman) — used as-is against the real API, bypassing the login redirect.</p>
         <textarea id="manual-token-input" rows="3" placeholder="access_token, or {&quot;access_token&quot;: ..., &quot;refresh_token&quot;: ...}"></textarea>
-        <button class="btn-secondary" onclick="useManualToken()">Use Token</button>
+        <button class="btn-secondary" data-action="manual-token">Use Token</button>
       </details>
     </div>
   </div>
@@ -128,7 +128,7 @@
 
     <!-- Collapsible Sections — ordered by priority (safety/status first) -->
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="true" aria-controls="content-vehicle" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="true" aria-controls="content-vehicle" data-action="toggle-section">
         <span class="toggle-label">Vehicle Status</span>
         <span class="badge-count" id="badge-vehicle"></span>
         <span class="toggle-arrow" aria-hidden="true">▴</span>
@@ -150,7 +150,7 @@
     </div>
 
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-tires" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-tires" data-action="toggle-section">
         <span class="toggle-label">Tire Pressure</span>
         <span class="badge-count" id="badge-tire"></span>
         <span class="toggle-arrow" aria-hidden="true">▾</span>
@@ -166,7 +166,7 @@
     </div>
 
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-gps" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-gps" data-action="toggle-section">
         <span class="toggle-label">GPS &amp; Movement</span>
         <span class="badge-count"></span>
         <span class="toggle-arrow" aria-hidden="true">▾</span>
@@ -184,7 +184,7 @@
     </div>
 
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-wallbox" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-wallbox" data-action="toggle-section">
         <span class="toggle-label">Wallbox / Charger</span>
         <span class="badge-count"></span>
         <span class="toggle-arrow" aria-hidden="true">▾</span>
@@ -195,7 +195,7 @@
     </div>
 
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-chargeschedule" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-chargeschedule" data-action="toggle-section">
         <span class="toggle-label">Charge Schedules</span>
         <span class="badge-count"></span>
         <span class="toggle-arrow" aria-hidden="true">▾</span>
@@ -206,7 +206,7 @@
     </div>
 
     <div class="collapsible-section">
-      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-departure" onclick="toggleSection(this)">
+      <button class="collapse-toggle" aria-expanded="false" aria-controls="content-departure" data-action="toggle-section">
         <span class="toggle-label">Departure Times</span>
         <span class="badge-count"></span>
         <span class="toggle-arrow" aria-hidden="true">▾</span>
@@ -222,7 +222,7 @@
   <div id="refresh-bar" style="display:none;">
     <span id="vin-display" class="vin-footer">---</span>
     <span id="ford-rate-limit" class="ford-rate-limit" aria-live="polite"></span>
-    <button id="refresh-button" class="btn-secondary" onclick="refreshData()">⟳ Refresh Data</button>
+    <button id="refresh-button" class="btn-secondary" data-action="refresh">⟳ Refresh Data</button>
   </div>
 </div>
 
