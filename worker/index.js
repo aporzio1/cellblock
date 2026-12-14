@@ -181,6 +181,16 @@ function rateLimitedResponse(env, request, retryAfterMs) {
   });
 }
 
+function logFordFailure(operation, status, body) {
+  if (status < 400) return;
+  let traceId;
+  try {
+    const value = JSON.parse(body)?.traceId;
+    if (typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) traceId = value;
+  } catch { /* Never log an upstream response body. */ }
+  console.warn('Ford request failed', { operation, status, ...(traceId ? { traceId } : {}) });
+}
+
 async function exchangeToken(env, request, params) {
   const resp = await fetch(FORD_TOKEN_URL, {
     method: 'POST',
@@ -188,6 +198,7 @@ async function exchangeToken(env, request, params) {
     body: new URLSearchParams(params)
   });
   const body = await resp.text();
+  logFordFailure(params.grant_type === 'refresh_token' ? 'token_refresh' : 'token_exchange', resp.status, body);
   const headers = { 'Content-Type': 'application/json', ...corsHeaders(env, request) };
   // Pass through Retry-After if Ford rate-limited us
   const retryAfter = resp.headers.get('Retry-After');
@@ -316,6 +327,7 @@ export default {
           await membership.revokeAuthorization();
         }
         const body = await fordResp.text();
+        logFordFailure(url.pathname === `${DATA_PREFIX}telemetry` ? 'telemetry' : 'vehicle_data', fordResp.status, body);
         if (url.pathname === `${DATA_PREFIX}telemetry` && fordResp.status === 200 && vin !== undefined) {
           let telemetry;
           try { telemetry = JSON.parse(body); } catch { return json(env, request, 502, { error: 'Invalid Ford telemetry response' }); }
@@ -340,8 +352,7 @@ export default {
       // context in Workers Logs to diagnose an upstream Ford failure.
       console.error('Proxy request failed', {
         method: request.method,
-        path: url.pathname,
-        message: err instanceof Error ? err.message : String(err)
+        operation: url.pathname === `${DATA_PREFIX}telemetry` ? 'telemetry' : 'other'
       });
       return json(env, request, 502, { error: 'Proxy request failed' });
     }
