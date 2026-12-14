@@ -80,6 +80,19 @@ test('revoking enrollment stops Ford requests even when authorization remains', 
   assert.deepEqual(calls, []);
 });
 
+test('coordinator honors revoked owner even when KV still has an enrollment', async () => {
+  const { targetEnv, installationID } = await enrolledEnvironment();
+  const key = `ford-authorization:${installationID}`;
+  const record = JSON.parse(await targetEnv.INSTALLATIONS.get(key));
+  const storage = new MemoryKV();
+  await storage.put(`delivery-owner:${installationID}`, { enrollment: null, tokens: {}, legacyDisabled: true });
+  const calls = [];
+  const coordinator = new MonitoringCoordinatorCore(storage, targetEnv, async url => { calls.push(String(url)); return new Response('{}'); });
+  await coordinator.run([key], Date.now());
+  assert.ok(await targetEnv.INSTALLATIONS.get(`live-activity:${installationID}:${record.opaqueVehicleIDHash}`));
+  assert.deepEqual(calls, []);
+});
+
 test('scheduled monitoring is isolated when one authorization fails', async () => {
   const env = makeEnv({
     'ford-authorization:bad': JSON.stringify({ opaqueVehicleIDHash: 'missing', refreshTokenCiphertext: '{}' }),
