@@ -64,7 +64,7 @@ function fixture(t, { garageStatus = 200, garageBody = { vehicles: [{ vin: VIN }
         status: state.garageStatus, headers: { 'Content-Type': 'application/json' }
       });
     }
-    return new Response('{}', { status: state.telemetryStatus, headers: { 'Content-Type': 'application/json' } });
+    return new Response(state.body ?? '{}', { status: state.telemetryStatus, headers: { 'Content-Type': 'application/json' } });
   });
   const send = ({ auth = `Bearer ${TOKEN}`, query = `vin=${VIN}`, path = 'vehicle', ip = '192.0.2.1', forwarded } = {}) => {
     const headers = { Origin: 'https://cellblock.cc' };
@@ -85,6 +85,19 @@ function fixture(t, { garageStatus = 200, garageBody = { vehicles: [{ vin: VIN }
     }
   };
 }
+
+test('telemetry strips query upstream and verifies the returned VIN', async t => {
+  const f = fixture(t);
+  f.state.body = JSON.stringify({ vin: VIN, metrics: {} });
+  assert.equal((await f.send({ path: 'telemetry' })).status, 200);
+  assert.equal(f.telemetryCalls()[0].url, 'https://api.vehicle.ford.com/fcon-query/v1/telemetry');
+  f.advance();
+  f.state.body = JSON.stringify({ vin: OTHER_VIN });
+  assert.equal((await f.send({ path: 'telemetry' })).status, 502);
+  f.advance();
+  f.state.body = '{}';
+  assert.equal((await f.send({ path: 'telemetry' })).status, 502);
+});
 
 for (const auth of [null, 'garbage', 'Basic dummy', 'Bearer', 'Bearer dummy token', 'Bearer  dummy', 'Bearer dummy,other', `Bearer ${'x'.repeat(8193)}`]) {
   test(`malformed bearer rejected locally (${String(auth).slice(0, 30)})`, async t => {
@@ -216,3 +229,4 @@ test('non-VIN routes retain per-token limiter and image bypasses authorization',
   assert.equal(f.lookups.length, lookupCount);
   assert.ok(f.calls.at(-1).url.startsWith('https://build.ford.com/'));
 });
+
