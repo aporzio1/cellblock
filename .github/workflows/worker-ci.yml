@@ -27,6 +27,7 @@ jobs:
           cache-dependency-path: worker/package-lock.json
       - run: npm ci
       - run: npm test
+      - run: node --test test/web-logout.test.cjs
       - name: Package production configuration without uploading
         run: |
           npx --no-install wrangler deploy -c wrangler.live-activities.toml --dry-run --outdir "$RUNNER_TEMP/cellblock-worker"
