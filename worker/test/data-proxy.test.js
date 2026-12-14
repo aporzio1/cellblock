@@ -99,6 +99,18 @@ test('telemetry strips query upstream and verifies the returned VIN', async t =>
   assert.equal((await f.send({ path: 'telemetry' })).status, 502);
 });
 
+test('logs upstream failures without VIN or token data', async t => {
+  const f = fixture(t, { telemetryStatus: 400 });
+  f.state.body = JSON.stringify({ traceId: '12345678-1234-1234-1234-123456789abc', vin: VIN, token: TOKEN });
+  const logged = [];
+  t.mock.method(console, 'warn', (...args) => logged.push(args));
+  assert.equal((await f.send({ path: 'telemetry' })).status, 400);
+  const entry = JSON.stringify(logged);
+  assert.match(entry, /12345678-1234-1234-1234-123456789abc/);
+  assert.doesNotMatch(entry, new RegExp(VIN));
+  assert.doesNotMatch(entry, new RegExp(TOKEN.replaceAll('.', '\\.')));
+});
+
 for (const auth of [null, 'garbage', 'Basic dummy', 'Bearer', 'Bearer dummy token', 'Bearer  dummy', 'Bearer dummy,other', `Bearer ${'x'.repeat(8193)}`]) {
   test(`malformed bearer rejected locally (${String(auth).slice(0, 30)})`, async t => {
     const f = fixture(t);
@@ -229,4 +241,5 @@ test('non-VIN routes retain per-token limiter and image bypasses authorization',
   assert.equal(f.lookups.length, lookupCount);
   assert.ok(f.calls.at(-1).url.startsWith('https://build.ford.com/'));
 });
+
 
