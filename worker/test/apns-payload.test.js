@@ -17,3 +17,10 @@ test('ordinary updates do not add start attributes or alert', () => {
   assert.equal(aps.alert, undefined);
   assert.equal(aps['attributes-type'], undefined);
 });
+
+test('missing and old source timestamps are marked stale', () => {
+  assert.equal(apnsPayload('update', { ...telemetry, sourceTimestamp: null }, {}, now).aps['content-state'].isStale, true);
+  assert.equal(apnsPayload('update', { ...telemetry, sourceTimestamp: new Date(now - 901000).toISOString() }, {}, now).aps['content-state'].isStale, true);
+  assert.equal(apnsPayload('update', { ...telemetry, sourceTimestamp: new Date(now).toISOString() }, {}, now).aps['content-state'].isStale, false);
+});
+
