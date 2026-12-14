@@ -8,6 +8,8 @@ export class MonitoringCoordinator extends DurableObject {
     this.coordinator = new MonitoringCoordinatorCore(ctx.storage, env);
   }
   async run(keys, now) { return this.coordinator.run(keys, now); }
+  async mutate(command) { return this.coordinator.mutate(command); }
+  async readOwner(installationID) { return this.coordinator.readOwner(installationID); }
 }
 
 // Lightning Rod token/data proxy — Cloudflare Worker port of server/index.js.
@@ -353,4 +355,5 @@ export default {
     else await work;
   }
 };
+
 
