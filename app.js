@@ -1220,8 +1220,12 @@ function showDashboard() {
 
 function logout() {
   clearTokens();
+  clearCache();
+  sessionStorage.removeItem('auth_state');
+  if (refs['manual-token-input']) refs['manual-token-input'].value = '';
   vinCache = null;
-  showLogin();
+  // Reload to cancel in-flight work and clear all rendered vehicle data.
+  window.location.replace(window.location.pathname);
 }
 
 function toggleSection(btn) {
