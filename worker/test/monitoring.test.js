@@ -26,7 +26,12 @@ class MemoryKV {
 
 test('monitoring uses Ford updateTime as the source timestamp', () => {
   const value = decodeTelemetry({ updateTime: '2026-11-16T12:00:00Z', metrics: {} });
-  assert.equal(value.sourceTimestamp, '2026-11-16T12:00:00Z');
+  assert.equal(Date.parse(value.sourceTimestamp), Date.parse('2026-11-16T12:00:00Z'));
+});
+
+test('missing or invalid Ford source time remains unknown', () => {
+  assert.equal(decodeTelemetry({ metrics: {} }).sourceTimestamp, null);
+  assert.equal(decodeTelemetry({ updateTime: 'invalid', metrics: {} }).sourceTimestamp, null);
 });
 
 test('DC charging power uses EVSE output even below 25 kW', () => {
