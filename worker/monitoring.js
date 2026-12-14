@@ -73,9 +73,10 @@ export function decodeTelemetry(body) {
   const metrics = body?.metrics || {};
   const displayStatus = stringValue(metricValue(metrics, 'xevBatteryChargeDisplayStatus'));
   const plugStatus = stringValue(metricValue(metrics, 'xevPlugChargerStatus'));
-  const voltage = numberValue(metricValue(metrics, 'xevBatteryChargerVoltageOutput'));
-  const current = numberValue(metricValue(metrics, 'xevBatteryChargerCurrentOutput'));
-  const powerKW = voltage !== null && current !== null ? (voltage * current) / 1000 : null;
+  const isDC = stringValue(metricValue(metrics, 'xevChargeStationPowerType')) === 'DC_FAST';
+  const voltage = numberValue(metricValue(metrics, isDC ? 'xevEvseBatteryDcVoltageOutput' : 'xevBatteryChargerVoltageOutput'));
+  const current = numberValue(metricValue(metrics, isDC ? 'xevEvseBatteryDcCurrentOutput' : 'xevBatteryChargerCurrentOutput'));
+  const powerKW = voltage !== null && current !== null && voltage >= 0 && current >= 0 ? (voltage * current) / 1000 : null;
   const explicitCharging = displayStatus === 'CHARGING' || displayStatus === 'IN_PROGRESS' ||
     plugStatus === 'CHARGING' || plugStatus === 'IN_PROGRESS';
   const explicitUnplugged = ['UNPLUGGED', 'DISCONNECTED', 'NOT_CHARGING', 'UNPLUGGED_STATUS'].includes(displayStatus) ||
@@ -83,6 +84,7 @@ export function decodeTelemetry(body) {
   const sourceTimestamp = body?.updateTime || body?.timestamp || body?.sourceTimestamp || body?.lastUpdated || new Date().toISOString();
   return {
     charging: !explicitUnplugged && (explicitCharging || (powerKW !== null && powerKW >= MIN_CHARGING_POWER_KW)),
+    isDC,
     powerKW,
     socPercent: numberValue(metricValue(metrics, 'xevBatteryStateOfCharge')),
     rangeKm: numberValue(metricValue(metrics, 'xevBatteryRange')),
@@ -91,8 +93,9 @@ export function decodeTelemetry(body) {
   };
 }
 
-function modeAllowsCharging(mode, telemetry) {
+export function modeAllowsCharging(mode, telemetry) {
   if (!telemetry.charging) return false;
+  if (telemetry.isDC) return mode === 'fast' || mode === 'both' || !mode;
   if (mode === 'fast') return telemetry.powerKW !== null && telemetry.powerKW >= FAST_CHARGING_POWER_KW;
   if (mode === 'allAC' || mode === 'home') return telemetry.powerKW !== null && telemetry.powerKW < FAST_CHARGING_POWER_KW;
   return mode === 'both' || !mode;
