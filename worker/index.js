@@ -284,7 +284,7 @@ export default {
       }
 
       if (request.method === 'GET' && url.pathname.startsWith(DATA_PREFIX)) {
-        const suffix = url.pathname.slice(DATA_PREFIX.length) + url.search;
+        const suffix = url.pathname.slice(DATA_PREFIX.length) + (url.pathname === `${DATA_PREFIX}telemetry` ? '' : url.search);
         const auth = request.headers.get('authorization');
         const bearer = auth && auth.length <= 8192 && /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i.exec(auth);
         if (!bearer) return json(env, request, 401, { error: 'Ford authorization required' });
@@ -314,6 +314,11 @@ export default {
           await membership.revokeAuthorization();
         }
         const body = await fordResp.text();
+        if (url.pathname === `${DATA_PREFIX}telemetry` && fordResp.status === 200 && vin !== undefined) {
+          let telemetry;
+          try { telemetry = JSON.parse(body); } catch { return json(env, request, 502, { error: 'Invalid Ford telemetry response' }); }
+          if (telemetry?.vin !== vin) return json(env, request, 502, { error: 'Ford telemetry vehicle mismatch' });
+        }
         const headers = {
           'Content-Type': fordResp.headers.get('content-type') || 'application/json',
           ...corsHeaders(env, request)
@@ -348,3 +353,4 @@ export default {
     else await work;
   }
 };
+
