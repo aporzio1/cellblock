@@ -90,6 +90,7 @@ const mToFt = m => typeof m === 'number' ? m * 3.28084 : undefined;
 // ===== INIT — single path =====
 document.addEventListener('DOMContentLoaded', () => {
   cacheDom();
+  setupPageActions();
   setupFordRateLimitSync();
   updateFordRateLimitUI();
   const params = new URLSearchParams(window.location.search);
@@ -106,6 +107,17 @@ document.addEventListener('DOMContentLoaded', () => {
     loadSession();
   }
 });
+
+// Bind page controls without inline scripts so the browser can enforce CSP.
+function setupPageActions() {
+  const actions = { login: () => startLogin(), logout: () => logout(),
+    'manual-token': () => useManualToken(), refresh: () => refreshData(),
+    'toggle-section': button => toggleSection(button) };
+  document.querySelectorAll('button[data-action]').forEach(button => {
+    const action = actions[button.dataset.action];
+    if (action) button.addEventListener('click', () => action(button));
+  });
+}
 
 // ===== DEMO MODE — ?demo=1, bypasses OAuth entirely with mock data =====
 // Mock shape below mirrors a real /telemetry response captured live
